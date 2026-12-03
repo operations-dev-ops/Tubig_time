@@ -18,8 +18,16 @@ import * as Location from 'expo-location';
 import * as Haptics from 'expo-haptics';
 import Svg, { Path, Circle, Line } from 'react-native-svg';
 
-const GLASS_ML = 250;
+const GLASS_ML = 250; // 1 cup / glass = 250 ml
 const SNOOZE_MINUTES_PER_GLASS = 20;
+
+const parsePositiveInt = (rawText) => {
+  const trimmed = String(rawText ?? '').trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const num = Number(trimmed);
+  if (!Number.isSafeInteger(num) || num <= 0) return null;
+  return num;
+};
 
 const getLocalDateKey = (dateObj = new Date()) => {
   const y = dateObj.getFullYear();
@@ -38,11 +46,11 @@ const formatDisplayDate = (dateKey) => {
 
 const formatGlassesCount = (mlAmount) => {
   const numMl = Number(mlAmount || 0);
-  if (numMl <= 0) return '0 glass';
+  if (numMl <= 0) return '0 cups';
   const rawGlasses = numMl / GLASS_ML;
   const rounded = Math.round(rawGlasses * 100) / 100;
   const displayNum = Number.isInteger(rounded) ? rounded : parseFloat(rounded.toFixed(2));
-  return `${displayNum} ${displayNum === 1 ? 'glass' : 'glasses'}`;
+  return `${displayNum} ${displayNum === 1 ? 'cup' : 'cups'}`;
 };
 
 const DropletIcon = ({ color = '#0284C7', size = 20 }) => (
@@ -174,10 +182,17 @@ const BackArrowIcon = ({ color = '#083344', size = 20 }) => (
 
 export default function App() {
   const [currentScreen, setCurrentScreen] = useState('Home');
+  const [activeDateKey, setActiveDateKey] = useState(getLocalDateKey());
   const [dailyGoal, setDailyGoal] = useState(2000);
+  const [isCustomGoalActive, setIsCustomGoalActive] = useState(false);
   const [currentIntake, setCurrentIntake] = useState(0);
+
+  // Unit choices: 'cups' or 'ml'
+  const [drinkUnit, setDrinkUnit] = useState('cups');
   const [drinkCustomInput, setDrinkCustomInput] = useState('');
+  const [goalUnit, setGoalUnit] = useState('cups');
   const [goalCustomInput, setGoalCustomInput] = useState('');
+
   const [history, setHistory] = useState([]);
   const [selectedHistoryIds, setSelectedHistoryIds] = useState([]);
   const [isHistorySelectionMode, setIsHistorySelectionMode] = useState(false);
@@ -190,7 +205,7 @@ export default function App() {
   const [recommendedGlasses, setRecommendedGlasses] = useState(8);
   const [recommendedGoalMl, setRecommendedGoalMl] = useState(2000);
   const [hydrationGuidelineText, setHydrationGuidelineText] = useState(
-    'Checking local temperature for your daily glasses...'
+    'Checking local temperature for your daily cups...'
   );
   const [vibrationIntervalSeconds, setVibrationIntervalSeconds] = useState(60);
   const [tempIntervalInput, setTempIntervalInput] = useState('60');
@@ -278,6 +293,27 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    const dayWatcher = setInterval(async () => {
+      const latestKey = getLocalDateKey();
+      if (latestKey !== activeDateKey) {
+        setActiveDateKey(latestKey);
+        setCurrentIntake(0);
+        setIsCustomGoalActive(false);
+        setSnoozeUntil(null);
+        setSnoozeMinutesApplied(0);
+        setRemainingSnoozeSec(0);
+        stopVibrationLoop();
+        await AsyncStorage.setItem('@current_intake', '0');
+        await AsyncStorage.setItem('@last_saved_date_key', latestKey);
+        await AsyncStorage.removeItem('@custom_goal_date_key');
+        await AsyncStorage.removeItem('@snooze_until');
+        await checkWeatherAndSetupHeatAlert();
+      }
+    }, 30000);
+    return () => clearInterval(dayWatcher);
+  }, [activeDateKey]);
+
+  useEffect(() => {
     if (!snoozeUntil) {
       setRemainingSnoozeSec(0);
       return;
@@ -326,7 +362,6 @@ export default function App() {
     Vibration.cancel();
   };
 
-  // Bibilangin lang ang mga ininom PAGKATAPOS ginawa ang target item
   const syncChecklistWithIntake = async (list, historyLogs, currentDateKey) => {
     const updated = list.map((item) => {
       if (item.targetDate === currentDateKey) {
@@ -360,8 +395,10 @@ export default function App() {
       const savedTheme = await AsyncStorage.getItem('@theme_mode');
       const savedChecklist = await AsyncStorage.getItem('@goal_checklist');
       const lastSavedDateKey = await AsyncStorage.getItem('@last_saved_date_key');
+      const savedCustomGoalKey = await AsyncStorage.getItem('@custom_goal_date_key');
       const savedSnoozeUntil = await AsyncStorage.getItem('@snooze_until');
       const todayKey = getLocalDateKey();
+      setActiveDateKey(todayKey);
 
       let parsedGoal = 2000;
       if (savedGoal) {
@@ -398,6 +435,7 @@ export default function App() {
         setCurrentIntake(0);
         await AsyncStorage.setItem('@current_intake', '0');
         await AsyncStorage.setItem('@last_saved_date_key', todayKey);
+        await AsyncStorage.removeItem('@custom_goal_date_key');
       } else {
         const savedIntake = await AsyncStorage.getItem('@current_intake');
         if (savedIntake) {
@@ -412,13 +450,17 @@ export default function App() {
         const todayActiveItem = parsedList.find((item) => item.targetDate === todayKey);
         if (todayActiveItem && Number(todayActiveItem.targetMl) > 0) {
           setDailyGoal(Number(todayActiveItem.targetMl));
+          setIsCustomGoalActive(true);
           await AsyncStorage.setItem('@daily_goal', String(todayActiveItem.targetMl));
+          await AsyncStorage.setItem('@custom_goal_date_key', todayKey);
+        } else {
+          setIsCustomGoalActive(savedCustomGoalKey === todayKey);
         }
       } else {
         const defaultList = [
           {
             id: 'init-1',
-            label: `Drink ${parsedGoal} ml (${formatGlassesCount(parsedGoal)})`,
+            label: `Drink ${formatGlassesCount(parsedGoal)} (${parsedGoal} ml)`,
             targetMl: parsedGoal,
             targetDate: todayKey,
             createdAt: 0,
@@ -443,27 +485,27 @@ export default function App() {
     if (temp >= 38) {
       targetGlasses = 15;
       conditionText = 'Extreme Heat';
-      instruction = `Super init (${temp}°C): ${targetGlasses} glasses (${targetGlasses * GLASS_ML} ml) ang bagay ngayon.`;
+      instruction = `Super init (${temp}°C): ${targetGlasses} cups (${targetGlasses * GLASS_ML} ml) ang bagay ngayon.`;
     } else if (temp >= 35) {
       targetGlasses = 13;
       conditionText = 'Very Hot';
-      instruction = `Init sobra (${temp}°C): ${targetGlasses} glasses (${targetGlasses * GLASS_ML} ml) ang sapat ngayong araw.`;
+      instruction = `Init sobra (${temp}°C): ${targetGlasses} cups (${targetGlasses * GLASS_ML} ml) ang sapat ngayong araw.`;
     } else if (temp >= 31) {
       targetGlasses = 11;
       conditionText = 'Hot Weather';
-      instruction = `Mainit ngayon (${temp}°C): ${targetGlasses} glasses (${targetGlasses * GLASS_ML} ml) ang sakto.`;
+      instruction = `Mainit ngayon (${temp}°C): ${targetGlasses} cups (${targetGlasses * GLASS_ML} ml) ang sakto.`;
     } else if (temp >= 27) {
       targetGlasses = 9;
       conditionText = 'Warm Breeze';
-      instruction = `Medyo mainit (${temp}°C): ${targetGlasses} glasses (${targetGlasses * GLASS_ML} ml) ang bagay ngayon.`;
+      instruction = `Medyo mainit (${temp}°C): ${targetGlasses} cups (${targetGlasses * GLASS_ML} ml) ang bagay ngayon.`;
     } else if (temp >= 20) {
       targetGlasses = 8;
       conditionText = 'Mild & Pleasant';
-      instruction = `Sakto lang ang init (${temp}°C): ${targetGlasses} glasses (${targetGlasses * GLASS_ML} ml) ang kailangan mo.`;
+      instruction = `Sakto lang ang init (${temp}°C): ${targetGlasses} cups (${targetGlasses * GLASS_ML} ml) ang kailangan mo.`;
     } else {
       targetGlasses = 7;
       conditionText = 'Cool Weather';
-      instruction = `Malamig-lamig (${temp}°C): ${targetGlasses} glasses (${targetGlasses * GLASS_ML} ml) lang ang kailangan mo.`;
+      instruction = `Malamig-lamig (${temp}°C): ${targetGlasses} cups (${targetGlasses * GLASS_ML} ml) lang ang kailangan mo.`;
     }
 
     const targetMl = targetGlasses * GLASS_ML;
@@ -474,8 +516,11 @@ export default function App() {
 
     const hasCustomGoalToday = await AsyncStorage.getItem('@custom_goal_date_key');
     if (hasCustomGoalToday !== getLocalDateKey()) {
+      setIsCustomGoalActive(false);
       setDailyGoal(targetMl);
       await AsyncStorage.setItem('@daily_goal', targetMl.toString());
+    } else {
+      setIsCustomGoalActive(true);
     }
 
     if (temp >= 31) {
@@ -588,12 +633,16 @@ export default function App() {
   };
 
   const trimSnoozeForRemovedDrink = async (amountMl) => {
-    if (!snoozeUntil || snoozeUntil <= Date.now()) return;
+    if (!snoozeUntil || snoozeUntil <= Date.now()) return 0;
     const removedMins = Math.round((amountMl / GLASS_ML) * SNOOZE_MINUTES_PER_GLASS);
-    if (removedMins <= 0) return;
+    if (removedMins <= 0) return 0;
 
     const nextUntil = snoozeUntil - removedMins * 60 * 1000;
     if (nextUntil <= Date.now()) {
+      if (snoozeTimeoutRef.current) {
+        clearTimeout(snoozeTimeoutRef.current);
+        snoozeTimeoutRef.current = null;
+      }
       setSnoozeUntil(null);
       setSnoozeMinutesApplied(0);
       setRemainingSnoozeSec(0);
@@ -605,13 +654,14 @@ export default function App() {
       setRemainingSnoozeSec(Math.ceil((nextUntil - Date.now()) / 1000));
       await AsyncStorage.setItem('@snooze_until', nextUntil.toString());
     }
+    return removedMins;
   };
 
   const handleRecordIntake = async (amount) => {
     const total = currentIntake + amount;
     const todayKey = getLocalDateKey();
     const todayStr = new Date().toLocaleDateString();
-    const glassesLabel = formatGlassesCount(amount);
+    const cupsLabel = formatGlassesCount(amount);
     const nowTs = Date.now();
 
     const newLog = {
@@ -634,18 +684,18 @@ export default function App() {
     const { addedMins, totalMins } = await applyDrinkSnooze(amount);
     const snoozeMsg =
       addedMins > 0
-        ? `\n\n+${addedMins} mins added (${glassesLabel}). Total pause: ${totalMins} mins.`
+        ? `\n\n+${addedMins} mins added (${cupsLabel}). Total pause: ${totalMins} mins.`
         : '';
 
     if (total >= dailyGoal && currentIntake < dailyGoal) {
       Alert.alert(
         'Goal Reached',
-        `You hit your ${dailyGoal} ml target today!${snoozeMsg}`
+        `You hit your ${formatGlassesCount(dailyGoal)} (${dailyGoal} ml) target today!${snoozeMsg}`
       );
     } else {
       Alert.alert(
         'Logged',
-        `Added ${amount} ml (${glassesLabel}).${snoozeMsg}`
+        `Added ${cupsLabel} (${amount} ml).${snoozeMsg}`
       );
     }
     setCurrentScreen('Home');
@@ -693,6 +743,7 @@ export default function App() {
     setHistory(remainingHistory);
     await AsyncStorage.setItem('@water_history', JSON.stringify(remainingHistory));
 
+    let trimmedMins = 0;
     if (remainingHistory.length === 0) {
       setCurrentIntake(0);
       setSnoozeUntil(null);
@@ -713,11 +764,17 @@ export default function App() {
         setCurrentIntake(nextIntake);
         await AsyncStorage.setItem('@current_intake', String(nextIntake));
         await syncChecklistWithIntake(goalChecklist, remainingHistory, todayKey);
-        await trimSnoozeForRemovedDrink(removedTodayMl);
+        trimmedMins = await trimSnoozeForRemovedDrink(removedTodayMl);
       }
     }
 
     exitHistorySelectionMode();
+    if (trimmedMins > 0) {
+      Alert.alert(
+        'Records Deleted',
+        `Removed selected entries and trimmed ${trimmedMins}m from your snooze timer.`
+      );
+    }
   };
 
   const handleDeleteSelectedHistory = () => {
@@ -734,21 +791,21 @@ export default function App() {
     );
   };
 
-  // Laging 'Not Yet' sa simula kapag nag-save ng bagong target
-  const handleSaveGoal = async (newGoal) => {
+  const handleSaveGoal = async (newGoalMl) => {
     try {
       const todayKey = getLocalDateKey();
       const nowTs = Date.now();
       await AsyncStorage.setItem('@last_saved_date_key', todayKey);
       await AsyncStorage.setItem('@custom_goal_date_key', todayKey);
-      setDailyGoal(newGoal);
-      await AsyncStorage.setItem('@daily_goal', newGoal.toString());
+      setIsCustomGoalActive(true);
+      setDailyGoal(newGoalMl);
+      await AsyncStorage.setItem('@daily_goal', newGoalMl.toString());
 
-      const glassesText = formatGlassesCount(newGoal);
+      const cupsText = formatGlassesCount(newGoalMl);
       const newChecklistItem = {
         id: nowTs.toString(),
-        label: `Drink ${newGoal} ml (${glassesText})`,
-        targetMl: newGoal,
+        label: `Drink ${cupsText} (${newGoalMl} ml)`,
+        targetMl: newGoalMl,
         targetDate: todayKey,
         createdAt: nowTs,
         status: 'Not Yet',
@@ -759,7 +816,22 @@ export default function App() {
       await AsyncStorage.setItem('@goal_checklist', JSON.stringify(updatedChecklist));
       Alert.alert(
         'Target Saved',
-        `Added ${newGoal} ml (${glassesText}) target for ${formatDisplayDate(todayKey)}.`
+        `Added ${cupsText} (${newGoalMl} ml) custom target for ${formatDisplayDate(todayKey)}.`
+      );
+    } catch (e) {
+      console.log(e);
+    }
+  };
+
+  const handleUseWeatherRecommendedGoal = async () => {
+    try {
+      await AsyncStorage.removeItem('@custom_goal_date_key');
+      setIsCustomGoalActive(false);
+      setDailyGoal(recommendedGoalMl);
+      await AsyncStorage.setItem('@daily_goal', String(recommendedGoalMl));
+      Alert.alert(
+        'Weather Target Active',
+        `Switched daily goal back to weather recommendation: ${recommendedGlasses} cups (${recommendedGoalMl} ml).`
       );
     } catch (e) {
       console.log(e);
@@ -793,10 +865,13 @@ export default function App() {
       await AsyncStorage.setItem('@goal_checklist', JSON.stringify(updated));
       const nextTodayItem = updated.find((item) => item.targetDate === todayKey);
       if (nextTodayItem && Number(nextTodayItem.targetMl) > 0) {
+        setIsCustomGoalActive(true);
         setDailyGoal(Number(nextTodayItem.targetMl));
         await AsyncStorage.setItem('@daily_goal', String(nextTodayItem.targetMl));
+        await AsyncStorage.setItem('@custom_goal_date_key', todayKey);
       } else {
         await AsyncStorage.removeItem('@custom_goal_date_key');
+        setIsCustomGoalActive(false);
         setDailyGoal(recommendedGoalMl);
         await AsyncStorage.setItem('@daily_goal', String(recommendedGoalMl));
       }
@@ -814,21 +889,22 @@ export default function App() {
   };
 
   const handleSaveVibrationInterval = async () => {
-    const val = parseInt(tempIntervalInput, 10);
-    if (!isNaN(val) && val >= 10) {
+    const val = parsePositiveInt(tempIntervalInput);
+    if (val !== null && val >= 10) {
       setVibrationIntervalSeconds(val);
+      setTempIntervalInput(String(val));
       await AsyncStorage.setItem('@vibe_interval', val.toString());
       Alert.alert('Saved', `Interval updated to ${val} seconds.`);
       setCurrentScreen('Settings');
     } else {
-      Alert.alert('Invalid Number', 'Enter a value of at least 10 seconds.');
+      Alert.alert('Invalid Number', 'Enter a whole number of at least 10 seconds.');
     }
   };
 
   const handleResetTodayIntake = () => {
     openConfirmModal(
-      "Reset Today's Glasses",
-      'Reset today’s logged glasses and active snooze timer back to 0?',
+      "Reset Today's Cups",
+      'Reset today’s logged cups and active snooze timer back to 0?',
       async () => {
         const todayKey = getLocalDateKey();
         setCurrentIntake(0);
@@ -881,6 +957,45 @@ export default function App() {
   const borderColor = isOcean ? '#1B525C' : '#BAE6FD';
   const navBg = isOcean ? '#09282E' : '#FFFFFF';
 
+  const renderUnitSelector = (selectedUnit, onSelectUnit) => (
+    <View style={[styles.unitToggleContainer, { backgroundColor: surfaceSoftBg, borderColor }]}>
+      <TouchableOpacity
+        activeOpacity={0.85}
+        style={[
+          styles.unitToggleBtn,
+          selectedUnit === 'cups' && { backgroundColor: '#0284C7' },
+        ]}
+        onPress={() => onSelectUnit('cups')}
+      >
+        <Text
+          style={[
+            styles.unitToggleText,
+            { color: selectedUnit === 'cups' ? '#FFFFFF' : textColor },
+          ]}
+        >
+          Cups (1 cup = 250 ml)
+        </Text>
+      </TouchableOpacity>
+      <TouchableOpacity
+        activeOpacity={0.85}
+        style={[
+          styles.unitToggleBtn,
+          selectedUnit === 'ml' && { backgroundColor: '#0284C7' },
+        ]}
+        onPress={() => onSelectUnit('ml')}
+      >
+        <Text
+          style={[
+            styles.unitToggleText,
+            { color: selectedUnit === 'ml' ? '#FFFFFF' : textColor },
+          ]}
+        >
+          ml (Milliliters)
+        </Text>
+      </TouchableOpacity>
+    </View>
+  );
+
   const renderHome = () => (
     <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
       <View style={styles.headerContainer}>
@@ -892,7 +1007,7 @@ export default function App() {
             <Text style={[styles.appTitle, { color: textColor }]}>TUBIG TIME</Text>
           </View>
           <Text style={[styles.headerSubtitle, { color: subTextColor }]}>
-            Stay cool, drink your glasses
+            Stay cool, drink your cups
           </Text>
         </View>
         <TouchableOpacity
@@ -934,7 +1049,7 @@ export default function App() {
         </View>
         <Text style={styles.weatherBodyCopy}>
           {isGoalComplete
-            ? 'All glasses done for today. Nice work!'
+            ? 'All cups done for today. Nice work!'
             : hydrationGuidelineText}
         </Text>
         <TouchableOpacity
@@ -947,8 +1062,8 @@ export default function App() {
           </View>
           <Text style={styles.exactGlassBannerText}>
             {isGoalComplete
-              ? `Done: ${currentGlasses} Glasses (${currentIntake} ml)`
-              : `Need Today: ${recommendedGlasses} Glasses (${recommendedGoalMl} ml)`}
+              ? `Done: ${currentGlasses} Cups (${currentIntake} ml)`
+              : `Weather Advice: ${recommendedGlasses} Cups (${recommendedGoalMl} ml)`}
           </Text>
         </TouchableOpacity>
       </View>
@@ -963,7 +1078,7 @@ export default function App() {
             <PlusIcon color="#FFFFFF" size={20} />
           </View>
           <Text style={styles.quickCardTitle}>Drink Water</Text>
-          <Text style={styles.quickCardSub}>+20m pause per glass</Text>
+          <Text style={styles.quickCardSub}>+20m pause per cup</Text>
         </TouchableOpacity>
         <TouchableOpacity
           activeOpacity={0.85}
@@ -973,7 +1088,7 @@ export default function App() {
           <View style={styles.cardIconCircle}>
             <SunIcon color="#FFFFFF" size={20} />
           </View>
-          <Text style={styles.quickCardTitle}>Glass Target</Text>
+          <Text style={styles.quickCardTitle}>Cup Target</Text>
           <Text style={styles.quickCardSub}>Target & daily checklist</Text>
         </TouchableOpacity>
       </View>
@@ -987,13 +1102,33 @@ export default function App() {
 
       <View style={[styles.card, { backgroundColor: cardBg, borderColor }]}>
         <View style={styles.rowBetween}>
-          <Text style={[styles.cardTitle, { color: textColor }]}>Glasses Drunk</Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+            <Text style={[styles.cardTitle, { color: textColor }]}>Cups Drunk</Text>
+            <View
+              style={[
+                styles.goalModePill,
+                {
+                  backgroundColor: isCustomGoalActive ? '#CCFBF1' : '#E0F2FE',
+                  borderColor: isCustomGoalActive ? '#14B8A6' : '#0284C7',
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.goalModePillText,
+                  { color: isCustomGoalActive ? '#0F766E' : '#0369A1' },
+                ]}
+              >
+                {isCustomGoalActive ? 'Custom Target' : 'Weather Target'}
+              </Text>
+            </View>
+          </View>
           <Text style={styles.percentBadge}>{progressPercent}%</Text>
         </View>
         <View style={styles.meterBigRow}>
           <Text style={styles.meterCurrent}>{currentGlasses}</Text>
           <Text style={[styles.meterGoal, { color: subTextColor }]}>
-            / {totalGlassesGoal} glasses ({currentIntake} ml / {dailyGoal} ml)
+            / {totalGlassesGoal} cups ({currentIntake} ml / {dailyGoal} ml)
           </Text>
         </View>
         <View style={[styles.progressTrack, { backgroundColor: surfaceSoftBg }]}>
@@ -1017,76 +1152,137 @@ export default function App() {
     </View>
   );
 
-  const renderRecord = () => (
-    <View style={[styles.screenContainer, { backgroundColor: currentBg }]}>
-      {renderScreenHeader('Drink Water', 'Home')}
-      <Text style={[styles.helperText, { color: subTextColor }]}>
-        Every glass adds +20 minutes to your pause timer (1 glass = +20m, 2 glasses = +40m, 3 glasses = +60m).
-      </Text>
-      <View style={styles.presetRow}>
-        <TouchableOpacity
-          activeOpacity={0.85}
-          style={[styles.glassChoiceCard, { backgroundColor: cardBg, borderColor: '#0284C7' }]}
-          onPress={() => handleRecordIntake(250)}
-        >
-          <View style={{ marginBottom: 8 }}>
-            <DropletIcon color="#0284C7" size={26} />
-          </View>
-          <Text style={styles.choiceMain}>1 Glass (250 ml)</Text>
-          <Text style={[styles.choiceSnooze, { color: subTextColor }]}>+20m pause</Text>
-        </TouchableOpacity>
-        <TouchableOpacity
-          activeOpacity={0.85}
-          style={[styles.glassChoiceCard, { backgroundColor: cardBg, borderColor: '#0D9488' }]}
-          onPress={() => handleRecordIntake(500)}
-        >
-          <View style={{ flexDirection: 'row', marginBottom: 8 }}>
-            <DropletIcon color="#0D9488" size={24} />
-            <View style={{ width: 6 }} />
-            <DropletIcon color="#0D9488" size={24} />
-          </View>
-          <Text style={[styles.choiceMain, { color: '#0D9488' }]}>2 Glasses (500 ml)</Text>
-          <Text style={[styles.choiceSnooze, { color: subTextColor }]}>+40m pause</Text>
-        </TouchableOpacity>
-      </View>
-      <View style={[styles.card, { backgroundColor: cardBg, borderColor }]}>
-        <Text style={[styles.inputLabel, { color: textColor }]}>
-          Other amount in ml (250 ml = +20m)
+  const renderRecord = () => {
+    const parsedDrinkRaw = parsePositiveInt(drinkCustomInput);
+    const computedDrinkMl =
+      parsedDrinkRaw !== null
+        ? drinkUnit === 'cups'
+          ? parsedDrinkRaw * GLASS_ML
+          : parsedDrinkRaw
+        : null;
+    const computedDrinkSnoozeMins =
+      computedDrinkMl !== null
+        ? Math.round((computedDrinkMl / GLASS_ML) * SNOOZE_MINUTES_PER_GLASS)
+        : 0;
+
+    return (
+      <ScrollView
+        contentContainerStyle={[styles.scrollContent, { backgroundColor: currentBg }]}
+        showsVerticalScrollIndicator={false}
+      >
+        {renderScreenHeader('Drink Water', 'Home')}
+        <Text style={[styles.helperText, { color: subTextColor }]}>
+          Every cup (250 ml) adds +20 minutes to your pause timer (1 cup = +20m, 2 cups = +40m, 3 cups = +60m).
         </Text>
-        <TextInput
-          style={[
-            styles.input,
-            { backgroundColor: surfaceSoftBg, color: textColor, borderColor },
-          ]}
-          placeholder="e.g. 200 or 750"
-          placeholderTextColor={subTextColor}
-          keyboardType="numeric"
-          value={drinkCustomInput}
-          onChangeText={setDrinkCustomInput}
-        />
-        <TouchableOpacity
-          activeOpacity={0.85}
-          style={styles.primaryBtn}
-          onPress={() => {
-            const val = parseInt(drinkCustomInput, 10);
-            if (val > 0) {
-              handleRecordIntake(val);
-              setDrinkCustomInput('');
-            } else {
-              Alert.alert('Invalid Amount', 'Type a valid ml number.');
-            }
-          }}
-        >
-          <Text style={styles.primaryBtnText}>Save Drink</Text>
-        </TouchableOpacity>
-      </View>
-    </View>
-  );
+        <View style={styles.presetRow}>
+          <TouchableOpacity
+            activeOpacity={0.85}
+            style={[styles.glassChoiceCard, { backgroundColor: cardBg, borderColor: '#0284C7' }]}
+            onPress={() => handleRecordIntake(250)}
+          >
+            <View style={{ marginBottom: 8 }}>
+              <DropletIcon color="#0284C7" size={26} />
+            </View>
+            <Text style={styles.choiceMain}>1 Cup (250 ml)</Text>
+            <Text style={[styles.choiceSnooze, { color: subTextColor }]}>+20m pause</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            activeOpacity={0.85}
+            style={[styles.glassChoiceCard, { backgroundColor: cardBg, borderColor: '#0D9488' }]}
+            onPress={() => handleRecordIntake(500)}
+          >
+            <View style={{ flexDirection: 'row', marginBottom: 8 }}>
+              <DropletIcon color="#0D9488" size={24} />
+              <View style={{ width: 6 }} />
+              <DropletIcon color="#0D9488" size={24} />
+            </View>
+            <Text style={[styles.choiceMain, { color: '#0D9488' }]}>2 Cups (500 ml)</Text>
+            <Text style={[styles.choiceSnooze, { color: subTextColor }]}>+40m pause</Text>
+          </TouchableOpacity>
+        </View>
+        <View style={[styles.card, { backgroundColor: cardBg, borderColor }]}>
+          <Text style={[styles.inputLabel, { color: textColor }]}>
+            Choose unit to log:
+          </Text>
+          {renderUnitSelector(drinkUnit, (unit) => {
+            setDrinkUnit(unit);
+            setDrinkCustomInput('');
+          })}
+          <Text style={[styles.inputLabel, { color: textColor }]}>
+            {drinkUnit === 'cups'
+              ? 'Number of cups (1 cup = 250 ml)'
+              : 'Amount in ml (250 ml = 1 cup)'}
+          </Text>
+          <TextInput
+            style={[
+              styles.input,
+              {
+                backgroundColor: surfaceSoftBg,
+                color: textColor,
+                borderColor,
+                marginBottom: computedDrinkMl !== null ? 8 : 12,
+              },
+            ]}
+            placeholder={drinkUnit === 'cups' ? 'e.g. 1, 2, or 3' : 'e.g. 250 or 500'}
+            placeholderTextColor={subTextColor}
+            keyboardType="number-pad"
+            value={drinkCustomInput}
+            onChangeText={(txt) => setDrinkCustomInput(txt.replace(/[^0-9]/g, ''))}
+          />
+          {computedDrinkMl !== null && (
+            <View style={[styles.glassPreviewBox, { backgroundColor: surfaceSoftBg, borderColor }]}>
+              <DropletIcon color="#0284C7" size={16} />
+              <Text style={[styles.glassPreviewText, { color: textColor, flex: 1 }]}>
+                Katumbas:{' '}
+                <Text style={styles.glassPreviewHighlight}>
+                  {drinkUnit === 'cups'
+                    ? `${computedDrinkMl} ml`
+                    : formatGlassesCount(computedDrinkMl)}
+                </Text>
+                {computedDrinkSnoozeMins > 0 ? ` (+${computedDrinkSnoozeMins}m pause)` : ''}
+              </Text>
+            </View>
+          )}
+          <TouchableOpacity
+            activeOpacity={0.85}
+            style={styles.primaryBtn}
+            onPress={() => {
+              if (computedDrinkMl !== null && computedDrinkMl > 0) {
+                handleRecordIntake(computedDrinkMl);
+                setDrinkCustomInput('');
+              } else {
+                Alert.alert(
+                  'Invalid Amount',
+                  drinkUnit === 'cups'
+                    ? 'Type a valid whole number of cups greater than 0.'
+                    : 'Type a valid whole ml number greater than 0.'
+                );
+              }
+            }}
+          >
+            <Text style={styles.primaryBtnText}>
+              {drinkUnit === 'cups' ? 'Save Cups' : 'Save Drink'}
+            </Text>
+          </TouchableOpacity>
+        </View>
+      </ScrollView>
+    );
+  };
 
   const renderGoal = () => {
-    const parsedGoalPreview = parseInt(goalCustomInput, 10);
-    const hasValidGoalPreview = !isNaN(parsedGoalPreview) && parsedGoalPreview > 0;
-    const previewGlassesText = hasValidGoalPreview ? formatGlassesCount(parsedGoalPreview) : '';
+    const parsedGoalRaw = parsePositiveInt(goalCustomInput);
+    const computedGoalMl =
+      parsedGoalRaw !== null
+        ? goalUnit === 'cups'
+          ? parsedGoalRaw * GLASS_ML
+          : parsedGoalRaw
+        : null;
+    const hasValidGoalPreview = computedGoalMl !== null && computedGoalMl > 0;
+    const previewConvertedText = hasValidGoalPreview
+      ? goalUnit === 'cups'
+        ? `${computedGoalMl} ml (${formatGlassesCount(computedGoalMl)})`
+        : `${formatGlassesCount(computedGoalMl)} (${computedGoalMl} ml)`
+      : '';
 
     const filteredChecklist = goalChecklist.filter((item) => {
       if (checklistFilter === 'today') return item.targetDate === todayKey;
@@ -1099,10 +1295,57 @@ export default function App() {
         contentContainerStyle={[styles.scrollContent, { backgroundColor: currentBg }]}
         showsVerticalScrollIndicator={false}
       >
-        {renderScreenHeader('Glass Target', 'Home')}
+        {renderScreenHeader('Cup Target', 'Home')}
+        <View style={[styles.card, { backgroundColor: cardBg, borderColor }]}>
+          <View style={[styles.rowBetween, { marginBottom: 8 }]}>
+            <Text style={[styles.cardTitle, { color: textColor }]}>Active Daily Target</Text>
+            <View
+              style={[
+                styles.goalModePill,
+                {
+                  backgroundColor: isCustomGoalActive ? '#CCFBF1' : '#E0F2FE',
+                  borderColor: isCustomGoalActive ? '#14B8A6' : '#0284C7',
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.goalModePillText,
+                  { color: isCustomGoalActive ? '#0F766E' : '#0369A1' },
+                ]}
+              >
+                {isCustomGoalActive ? 'Custom Target' : 'Weather Target'}
+              </Text>
+            </View>
+          </View>
+          <Text style={[styles.helperText, { color: subTextColor, marginBottom: isCustomGoalActive ? 10 : 0 }]}>
+            Current Goal: {formatGlassesCount(dailyGoal)} ({dailyGoal} ml) • Weather Advice: {recommendedGlasses} cups ({recommendedGoalMl} ml)
+          </Text>
+          {isCustomGoalActive && (
+            <TouchableOpacity
+              activeOpacity={0.85}
+              style={[styles.secondaryOutlineBtn, { backgroundColor: surfaceSoftBg, borderColor: '#0284C7' }]}
+              onPress={handleUseWeatherRecommendedGoal}
+            >
+              <Text style={styles.secondaryOutlineBtnText}>
+                Use Weather Recommended ({recommendedGlasses} cups / {recommendedGoalMl} ml)
+              </Text>
+            </TouchableOpacity>
+          )}
+        </View>
+
         <View style={[styles.card, { backgroundColor: cardBg, borderColor }]}>
           <Text style={[styles.inputLabel, { color: textColor }]}>
-            Custom target for today ({formatDisplayDate(todayKey)}) in ml (1 glass = {GLASS_ML} ml)
+            Choose unit for today ({formatDisplayDate(todayKey)}):
+          </Text>
+          {renderUnitSelector(goalUnit, (unit) => {
+            setGoalUnit(unit);
+            setGoalCustomInput('');
+          })}
+          <Text style={[styles.inputLabel, { color: textColor }]}>
+            {goalUnit === 'cups'
+              ? `Target number of cups (1 cup = ${GLASS_ML} ml)`
+              : `Target amount in ml (1 cup = ${GLASS_ML} ml)`}
           </Text>
           <TextInput
             style={[
@@ -1114,17 +1357,17 @@ export default function App() {
                 marginBottom: hasValidGoalPreview ? 8 : 12,
               },
             ]}
-            placeholder="e.g. 250 or 500"
+            placeholder={goalUnit === 'cups' ? 'e.g. 1, 2, or 8' : 'e.g. 250 or 2000'}
             placeholderTextColor={subTextColor}
-            keyboardType="numeric"
+            keyboardType="number-pad"
             value={goalCustomInput}
-            onChangeText={setGoalCustomInput}
+            onChangeText={(txt) => setGoalCustomInput(txt.replace(/[^0-9]/g, ''))}
           />
           {hasValidGoalPreview && (
             <View style={[styles.glassPreviewBox, { backgroundColor: surfaceSoftBg, borderColor }]}>
               <DropletIcon color="#0284C7" size={16} />
               <Text style={[styles.glassPreviewText, { color: textColor }]}>
-                Katumbas: <Text style={styles.glassPreviewHighlight}>{previewGlassesText}</Text> ({parsedGoalPreview} ml)
+                Katumbas: <Text style={styles.glassPreviewHighlight}>{previewConvertedText}</Text>
               </Text>
             </View>
           )}
@@ -1132,12 +1375,16 @@ export default function App() {
             activeOpacity={0.85}
             style={styles.tealBtn}
             onPress={() => {
-              const val = parseInt(goalCustomInput, 10);
-              if (val > 0) {
-                handleSaveGoal(val);
+              if (hasValidGoalPreview) {
+                handleSaveGoal(computedGoalMl);
                 setGoalCustomInput('');
               } else {
-                Alert.alert('Invalid Target', 'Type a valid ml target.');
+                Alert.alert(
+                  'Invalid Target',
+                  goalUnit === 'cups'
+                    ? 'Type a valid whole number of cups greater than 0.'
+                    : 'Type a valid whole ml target greater than 0.'
+                );
               }
             }}
           >
@@ -1193,9 +1440,10 @@ export default function App() {
               const isDrank = item.status === 'Drank';
               const badgeBg = isPastDate ? '#64748B' : isDrank ? '#16A34A' : '#DC2626';
               const badgeLabel = isPastDate ? 'Missed (Locked)' : isDrank ? 'Drank' : 'Not Yet';
-              const displayLabel = item.label.includes('glass')
-                ? item.label
-                : `${item.label} (${formatGlassesCount(item.targetMl)})`;
+              const displayLabel =
+                item.label.includes('cup') || item.label.includes('glass')
+                  ? item.label
+                  : `${item.label} (${formatGlassesCount(item.targetMl)})`;
               return (
                 <View
                   key={item.id}
@@ -1376,7 +1624,7 @@ export default function App() {
           </TouchableOpacity>
         </View>
         <Text style={[styles.helperText, { color: subTextColor, marginTop: 8 }]}>
-          Each glass adds +20 minutes to the active pause timer (2 glasses = +40m, 3 glasses = +60m).
+          Each cup (250 ml) adds +20 minutes to the active pause timer (2 cups = +40m, 3 cups = +60m).
         </Text>
         {isSnoozedNow && (
           <View style={[styles.activeSnoozeBox, { backgroundColor: surfaceSoftBg, borderColor }]}>
@@ -1399,8 +1647,8 @@ export default function App() {
             { backgroundColor: surfaceSoftBg, color: textColor, borderColor },
           ]}
           value={tempIntervalInput}
-          keyboardType="numeric"
-          onChangeText={setTempIntervalInput}
+          keyboardType="number-pad"
+          onChangeText={(txt) => setTempIntervalInput(txt.replace(/[^0-9]/g, ''))}
           placeholder="60"
           placeholderTextColor={subTextColor}
         />
@@ -1422,10 +1670,10 @@ export default function App() {
           Tungkol sa Tubig Time
         </Text>
         <Text style={[styles.helperText, { color: subTextColor, marginBottom: 10 }]}>
-          Ang Tubig Time ay isang pang-araw-araw na gabay sa pag-inom ng tubig na sumusukat sa tamang dami ng baso batay sa temperatura sa iyong lugar. Ang bawat karaniwang baso ay katumbas ng 250 ml para sa malinaw na pagsubaybay.
+          Ang Tubig Time ay isang pang-araw-araw na gabay sa pag-inom ng tubig na sumusukat sa tamang dami ng cups batay sa temperatura sa iyong lugar. Ang bawat karaniwang cup ay katumbas ng 250 ml para sa malinaw na pagsubaybay.
         </Text>
         <Text style={[styles.helperText, { color: subTextColor, marginBottom: 0 }]}>
-          Kapag mainit ang panahon at naka-on ang paalala, bawat basong naitatala ay nagdaragdag ng 20 minutong pahinga sa vibration alert at pinagsasama ang oras kapag sunod-sunod ang pag-inom.
+          Kapag mainit ang panahon at naka-on ang paalala, bawat cup na naitatala ay nagdaragdag ng 20 minutong pahinga sa vibration alert at pinagsasama ang oras kapag sunod-sunod ang pag-inom.
         </Text>
       </View>
       <View style={[styles.card, { backgroundColor: cardBg, borderColor }]}>
@@ -1433,7 +1681,7 @@ export default function App() {
           Pamantayan ng Sukat
         </Text>
         <Text style={[styles.helperText, { color: subTextColor, marginBottom: 0 }]}>
-          1 Baso = 250 ml • Pahinga sa Paalala = +20 minuto bawat baso
+          1 Cup = 250 ml • Pahinga sa Paalala = +20 minuto bawat cup
         </Text>
       </View>
     </ScrollView>
@@ -1447,10 +1695,18 @@ export default function App() {
       {renderScreenHeader('Help Center', 'Settings')}
       <View style={[styles.card, { backgroundColor: cardBg, borderColor }]}>
         <Text style={[styles.cardTitle, { color: textColor, marginBottom: 6 }]}>
+          Pagpili ng Cups o ml
+        </Text>
+        <Text style={[styles.helperText, { color: subTextColor, marginBottom: 0 }]}>
+          Sa Drink Water at Cup Target, maaari kang pumili sa pagitan ng Cups (1 cup = 250 ml) o ml bago mag-type ng numero. Awtomatikong ipinapakita ang katumbas na sukat bago mo i-save.
+        </Text>
+      </View>
+      <View style={[styles.card, { backgroundColor: cardBg, borderColor }]}>
+        <Text style={[styles.cardTitle, { color: textColor, marginBottom: 6 }]}>
           Listahan at Petsa ng Target
         </Text>
         <Text style={[styles.helperText, { color: subTextColor, marginBottom: 0 }]}>
-          Makikita sa Glass Target ang mga itinakdang target kasama ang petsa kung kailan ito dapat inumin. Nagiging berde ito kapag nainom na sa tamang araw at pula kapag hindi pa. Kapag lumipas na ang petsa, naka-lock na ito at hindi na maaaring markahang nainom.
+          Makikita sa Cup Target ang mga itinakdang target kasama ang petsa kung kailan ito dapat inumin. Nagiging berde ito kapag nainom na sa tamang araw at pula kapag hindi pa. Kapag lumipas na ang petsa, naka-lock na ito at hindi na maaaring markahang nainom.
         </Text>
       </View>
       <View style={[styles.card, { backgroundColor: cardBg, borderColor }]}>
@@ -1458,15 +1714,7 @@ export default function App() {
           Paano Gumagana ang 20-Minutong Snooze
         </Text>
         <Text style={[styles.helperText, { color: subTextColor, marginBottom: 0 }]}>
-          Ang pagtatala ng 1 baso (250 ml) ay nagdaragdag ng 20 minuto sa pause timer. Ang 2 baso (500 ml) ay nagdaragdag ng 40 minuto, at patuloy itong nadadagdagan sa bawat basong ilalagay mo.
-        </Text>
-      </View>
-      <View style={[styles.card, { backgroundColor: cardBg, borderColor }]}>
-        <Text style={[styles.cardTitle, { color: textColor, marginBottom: 6 }]}>
-          Hindi Nag-a-update ang Temperatura
-        </Text>
-        <Text style={[styles.helperText, { color: subTextColor, marginBottom: 0 }]}>
-          Tiyaking naka-on ang Location permission sa iyong device o browser, pagkatapos ay pindutin ang Temp sa itaas na bahagi ng Home screen upang i-refresh ang ulat ng panahon.
+          Ang pagtatala ng 1 cup (250 ml) ay nagdaragdag ng 20 minuto sa pause timer. Ang 2 cups (500 ml) ay nagdaragdag ng 40 minuto, at patuloy itong nadadagdagan sa bawat cup na ilalagay mo.
         </Text>
       </View>
     </ScrollView>
@@ -1511,7 +1759,7 @@ export default function App() {
           <View>
             <Text style={[styles.settingLabel, { color: textColor }]}>Drink Snooze</Text>
             <Text style={[styles.settingSub, { color: subTextColor }]}>
-              +20m added per glass logged
+              +20m added per cup logged
             </Text>
           </View>
         </View>
@@ -1531,9 +1779,9 @@ export default function App() {
             <RefreshIcon color="#0284C7" size={18} />
           </View>
           <View>
-            <Text style={[styles.settingLabel, { color: textColor }]}>Reset Today's Glasses</Text>
+            <Text style={[styles.settingLabel, { color: textColor }]}>Reset Today's Cups</Text>
             <Text style={[styles.settingSub, { color: subTextColor }]}>
-              Start fresh at 0 glasses
+              Start fresh at 0 cups
             </Text>
           </View>
         </View>
@@ -1921,6 +2169,16 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: '800',
   },
+  goalModePill: {
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 9,
+    paddingVertical: 3,
+  },
+  goalModePillText: {
+    fontSize: 10,
+    fontWeight: '800',
+  },
   rowBetween: {
     flexDirection: 'row',
     justifyContent: 'space-between',
@@ -2003,6 +2261,25 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     marginTop: 4,
   },
+  unitToggleContainer: {
+    flexDirection: 'row',
+    borderWidth: 1,
+    borderRadius: 14,
+    padding: 4,
+    marginBottom: 12,
+    gap: 6,
+  },
+  unitToggleBtn: {
+    flex: 1,
+    paddingVertical: 9,
+    paddingHorizontal: 8,
+    borderRadius: 10,
+    alignItems: 'center',
+  },
+  unitToggleText: {
+    fontSize: 12,
+    fontWeight: '800',
+  },
   inputLabel: {
     fontSize: 13,
     fontWeight: '700',
@@ -2033,6 +2310,18 @@ const styles = StyleSheet.create({
   glassPreviewHighlight: {
     color: '#0284C7',
     fontWeight: '900',
+  },
+  secondaryOutlineBtn: {
+    borderWidth: 1,
+    borderRadius: 14,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    alignItems: 'center',
+  },
+  secondaryOutlineBtnText: {
+    color: '#0284C7',
+    fontSize: 12,
+    fontWeight: '800',
   },
   primaryBtn: {
     backgroundColor: '#0284C7',
